@@ -203,7 +203,7 @@ and then restore it, by editing the series via
   accountant: reads, categorizes, reconciles and exports). The effective role is the
   one from the **membership** in the active organization; `is_superadmin` is a
   separate global flag for the `/admin` panel.
-- **Ruff** with `line-length = 110`, `target-version = "py312"`, rules
+- **Ruff** with `line-length = 110`, `target-version = "py315"`, rules
   `E,F,I,UP,B,ASYNC`, and it ignores `B008` (because of `Depends()` in FastAPI defaults).
 - **The MySQL schema is created by Alembic migrations**, applied by the
   `migrate` service; the *lifespan* `create_all` only runs with SQLite (dev and
