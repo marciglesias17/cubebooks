@@ -1,0 +1,159 @@
+# CubeBooks stack. Run ./setup.sh to create .env (or copy .env.example), then
+# docker compose up -d.
+services:
+  db:
+    image: mysql:9.7
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: cubebooks
+      MYSQL_USER: cubebooks
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?set in .env}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set in .env}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-u", "root", "-p$MYSQL_ROOT_PASSWORD"]
+      interval: 10s
+      retries: 10
+
+  redis:
+    image: redis:8.12-alpine
+    restart: unless-stopped
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      retries: 5
+
+  api:
+    # "up" pulls the published image; if it is not there (or no network), it
+    # builds it locally from ./backend. Built once, shared with worker/migrate.
+    build: ./backend
+    image: &backend-image ghcr.io/marciglesias17/cubebooks-backend:${CUBEBOOKS_VERSION:-latest}
+    restart: unless-stopped
+    environment: &backend-env
+      CUBEBOOKS_DATABASE_URL: mysql+aiomysql://cubebooks:${MYSQL_PASSWORD}@db:3306/cubebooks
+      CUBEBOOKS_REDIS_URL: redis://redis:6379/0
+      CUBEBOOKS_SECRET_KEY: ${SECRET_KEY:?set in .env}
+      CUBEBOOKS_CONFIG_MASTER_KEY: ${CONFIG_MASTER_KEY:?set in .env}
+      CUBEBOOKS_ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      # Cloudflare Turnstile secret (login bot-check); empty = disabled
+      CUBEBOOKS_TURNSTILE_SECRET: ${TURNSTILE_SECRET:-}
+      # Public site key for the login widget; the bot check needs secret AND key
+      CUBEBOOKS_TURNSTILE_SITEKEY: ${TURNSTILE_SITEKEY:-}
+      CUBEBOOKS_DOCS_PATH: /data/docs
+      # Document storage: "local" (default) or "s3" — see .env.example
+      CUBEBOOKS_STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+      CUBEBOOKS_S3_BUCKET: ${S3_BUCKET:-}
+      CUBEBOOKS_S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}   # empty = AWS; set for Wasabi/R2/MinIO
+      CUBEBOOKS_S3_REGION: ${S3_REGION:-}               # "auto" is fine for R2
+      CUBEBOOKS_S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+      CUBEBOOKS_S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+      CUBEBOOKS_S3_PREFIX: ${S3_PREFIX:-docs/}
+      CUBEBOOKS_ENVIRONMENT: prod
+      CUBEBOOKS_DEFAULT_ORG: ${DEFAULT_ORG:-Mi Empresa}
+      # PUBLIC_URL is the single source of the external address; without it
+      # the address falls back to https://${DOMAIN}.
+      CUBEBOOKS_PUBLIC_URL: ${PUBLIC_URL:-https://${DOMAIN}}
+      CUBEBOOKS_CORS_ORIGINS: '["${PUBLIC_URL:-https://${DOMAIN}}"]'
+      # MCP server. MCP_PUBLIC_URL is the RFC 8707 audience baked into every
+      # token, so changing it invalidates every live authorization — pick it
+      # once. MCP_MODE: write (default) | readonly | disabled, an operator kill
+      # switch for a rollout or an incident, not the everyday permission model.
+      CUBEBOOKS_MCP_MODE: ${MCP_MODE:-write}
+      CUBEBOOKS_MCP_PUBLIC_URL: ${PUBLIC_URL:-https://${DOMAIN}}/api/mcp
+      CUBEBOOKS_OAUTH_ISSUER: ${PUBLIC_URL:-https://${DOMAIN}}
+      CUBEBOOKS_OAUTH_DCR_ENABLED: ${OAUTH_DCR_ENABLED:-true}
+      CUBEBOOKS_ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      CUBEBOOKS_ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+    volumes:
+      - docs-data:/data/docs
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
+      interval: 15s
+      retries: 5
+
+  # One-shot schema migration; api and worker start only after it succeeds.
+  migrate:
+    image: *backend-image
+    # api provides the image (pulled or built); never try to pull it separately
+    pull_policy: never
+    command: ["python", "-m", "app.db.migrate"]
+    restart: "no"
+    environment: *backend-env
+    depends_on:
+      db:
+        condition: service_healthy
+
+  worker:
+    image: *backend-image
+    pull_policy: never
+    restart: unless-stopped
+    command: ["arq", "app.workers.main.WorkerSettings"]
+    environment: *backend-env
+    volumes:
+      - docs-data:/data/docs
+    depends_on:
+      api:
+        condition: service_healthy
+
+  web:
+    build: ./frontend
+    image: ghcr.io/marciglesias17/cubebooks-web:${CUBEBOOKS_VERSION:-latest}
+    restart: unless-stopped
+    environment:
+      API_URL: http://api:8000
+    depends_on:
+      api:
+        condition: service_healthy
+
+  proxy:
+    image: caddy:2.11
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    environment:
+      # A domain gets automatic TLS; ":80" serves plain HTTP (local use)
+      SITE_ADDRESS: ${SITE_ADDRESS:-${DOMAIN:?set DOMAIN or SITE_ADDRESS in .env}}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    depends_on:
+      - web
+      - api
+
+  backup:
+    image: mysql:9.7
+    restart: unless-stopped
+    # $$ escapes compose interpolation: the shell reads the container env.
+    # --set-gtid-purged=OFF: MySQL 9.7 runs with GTIDs on, and without it mysqldump
+    # needs RELOAD (a global privilege the app user does not have); 9.x also tries to
+    # dump masking policies, which the app user cannot read, hence --skip-masking-policies.
+    # Backs up both the DB (mysqldump) and the document store (docs-data volume,
+    # the invoice/expense PDFs) to ./backups, pruning either kind older than 30 days.
+    entrypoint: ["sh", "-c", "while true; do TS=$$(date +%Y%m%d-%H%M); mysqldump -h db -u cubebooks -p\"$$MYSQL_PASSWORD\" --single-transaction --no-tablespaces --set-gtid-purged=OFF --skip-masking-policies cubebooks | gzip > /backups/cubebooks-$$TS.sql.gz; tar czf /backups/docs-$$TS.tar.gz -C /data/docs . ; find /backups -name '*.sql.gz' -mtime +30 -delete; find /backups -name 'docs-*.tar.gz' -mtime +30 -delete; sleep 86400; done"]
+    environment:
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+    volumes:
+      - ./backups:/backups
+      - docs-data:/data/docs:ro
+    depends_on:
+      db:
+        condition: service_healthy
+      # The first dump runs at start-up: wait for the schema, or a fresh
+      # install backs up an empty database.
+      migrate:
+        condition: service_completed_successfully
+
+volumes:
+  mysql-data:
+  redis-data:
+  docs-data:
+  caddy-data:

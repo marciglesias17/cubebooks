@@ -1,0 +1,20 @@
+{
+  "expense_categories": {
+    "Servicios de profesionales independientes": {"name": "Servicios profesionales", "account_code": "62300000"},
+    "Consultoría y Gestoria": {"name": "Consultoría y Gestoría", "account_code": "62300000"},
+    "Servicio de Telecomunicaciones": {"name": "Telecomunicaciones", "account_code": "62900000"},
+    "Servicios en Cloud": {"name": "Servicios en Cloud", "account_code": "62900000"},
+    "Licencias Software": {"name": "Licencias de software", "account_code": "62900000"},
+    "Alquiler": {"name": "Alquileres", "account_code": "62100000"},
+    "Seguros": {"name": "Seguros", "account_code": "62500000"},
+    "Publicidad": {"name": "Publicidad", "account_code": "62700000"},
+    "Suministros": {"name": "Suministros", "account_code": "62800000"},
+    "Otros servicios": {"name": "Otros servicios", "account_code": "62900000"}
+  },
+  "expense_fallback": {"name": "Otros gastos", "account_code": "62900000"},
+  "income_accounts": {
+    "Ventas de mercaderías": "70000000",
+    "Prestaciones de servicios": "70500000"
+  },
+  "income_fallback": "70500000"
+}

@@ -1,0 +1,23 @@
+# SITE_ADDRESS is the domain (automatic TLS) or ":80" (plain HTTP, no domain).
+{$SITE_ADDRESS} {
+	encode gzip
+
+	# OAuth discovery documents live at the host root by RFC (9728 and 8414 fix
+	# the paths there), so they cannot sit under /api. Without this rule they
+	# fall into the catch-all below and Next.js answers 404 — and an MCP client
+	# that cannot read them never learns the authorization flow exists.
+	handle /.well-known/oauth-* {
+		reverse_proxy api:8000
+	}
+	handle /.well-known/openid-configuration {
+		reverse_proxy api:8000
+	}
+
+	# API goes straight to FastAPI; everything else to Next.js
+	handle /api/* {
+		reverse_proxy api:8000
+	}
+	handle {
+		reverse_proxy web:3000
+	}
+}
